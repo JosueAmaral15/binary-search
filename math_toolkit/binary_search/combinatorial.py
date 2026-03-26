@@ -51,17 +51,23 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 @njit(cache=True)
-def _calculate_result_numba(coefficients, weights, combo, wpn):
+def _calculate_result_numba(coefficients, weights, combo, wpn, filtered_mask):
     """
-    Numba-optimized calculation of result using core formula.
+    Numba-optimized calculation of result using core formula with filtering support.
     
-    Formula: param[i] * (W[i] if W[i]!=0 else (1 if combo[i] else W[i])) * (WPN if combo[i] else 1)
+    Formula: param[i] * weight_mult[i] * wpn_mult[i]
+    
+    where:
+      - If filtered_mask[i]=False (fixed weight): weight_mult[i] = W[i], wpn_mult[i] = 1
+      - If filtered_mask[i]=True and combo[i]=True: weight_mult[i] = 1, wpn_mult[i] = WPN  
+      - If filtered_mask[i]=True and combo[i]=False: weight_mult[i] = 0, wpn_mult[i] = 1
     
     Args:
         coefficients: Parameter array (must be contiguous)
         weights: Current weight array (must be contiguous)
         combo: Boolean combination array (must be contiguous)
         wpn: Current Weighted Possibility Number
+        filtered_mask: Boolean array indicating which indices are in filter
         
     Returns:
         Calculated result value
@@ -70,14 +76,17 @@ def _calculate_result_numba(coefficients, weights, combo, wpn):
     n = len(coefficients)
     
     for i in range(n):
-        # Determine effective weight
-        w = weights[i] if weights[i] != 0.0 else (1.0 if combo[i] else weights[i])
-        
-        # Determine multiplier
-        mult = wpn if combo[i] else 1.0
+        if filtered_mask[i]:
+            # This index is being tested - use combo and WPN
+            weight_mult = 1.0 if combo[i] else 0.0
+            wpn_mult = wpn if combo[i] else 1.0
+        else:
+            # Fixed weight (not in current filter) - use W[i] as-is
+            weight_mult = weights[i]
+            wpn_mult = 1.0
         
         # Accumulate result
-        result += coefficients[i] * w * mult
+        result += coefficients[i] * weight_mult * wpn_mult
     
     return result
 
@@ -392,6 +401,7 @@ class WeightCombinationSearch:
         WPN = self.initial_wpn
         truth_table = []
         previous_winner_result = 0.0  # Track previous cycle's winner result for filtering
+        previous_index_filtered = None  # Track previous cycle's filtered indices
         
         # Main search loop
         for cycle in range(max_iter):
@@ -456,7 +466,7 @@ class WeightCombinationSearch:
             
             for line_num, combo in enumerate(combos):
                 # Calculate result using core formula
-                result = self._calculate_result(coefficients_working, W, combo, WPN)
+                result = self._calculate_result(coefficients_working, W, combo, WPN, index_filtered)
                 
                 # Calculate differences
                 delta_abs = abs(result - target)
@@ -545,11 +555,21 @@ class WeightCombinationSearch:
                     logger.info(f"\n✅ Converged! Δ={winner['delta_abs']:.4f} ≤ {tolerance}")
                 
                 # Update weights one final time
-                for i in range(n_params):
-                    if winner['combo'][i]:
-                        if W[i] == 0:
-                            W[i] = 1
-                        W[i] *= WPN
+                # Only update weights for indices in the filter
+                if self.index_filtering and index_filtered:
+                    # Filtering mode: only update filtered indices
+                    for idx in index_filtered:
+                        if winner['combo'][idx]:
+                            if W[idx] == 0:
+                                W[idx] = 1
+                            W[idx] *= WPN
+                else:
+                    # No filtering: update all
+                    for i in range(n_params):
+                        if winner['combo'][i]:
+                            if W[i] == 0:
+                                W[i] = 1
+                            W[i] *= WPN
                 
                 # Save truth table if requested
                 if save_csv:
@@ -562,13 +582,27 @@ class WeightCombinationSearch:
                 return W
             
             # Update weights based on winner (if not converged)
-            for i in range(n_params):
-                if winner['combo'][i]:
-                    if W[i] == 0:
-                        # First time selected, initialize to 1
-                        W[i] = 1
-                    # Now multiply by WPN
-                    W[i] *= WPN
+            # Only update weights for indices in the filter
+            if self.index_filtering and index_filtered:
+                # Filtering mode: only update filtered indices
+                for idx in index_filtered:
+                    if winner['combo'][idx]:
+                        # This filtered index was selected in winner combo
+                        if W[idx] == 0:
+                            # First time selected, initialize to 1
+                            W[idx] = 1
+                        # Now multiply by WPN
+                        W[idx] *= WPN
+                # Fixed indices (not in filter) keep their weights unchanged
+            else:
+                # No filtering: update all indices as before
+                for i in range(n_params):
+                    if winner['combo'][i]:
+                        if W[i] == 0:
+                            # First time selected, initialize to 1
+                            W[i] = 1
+                        # Now multiply by WPN
+                        W[i] *= WPN
             
             if self.verbose:
                 logger.info(f"  Updated weights: W={W}")
@@ -577,9 +611,61 @@ class WeightCombinationSearch:
             if self.index_filtering:
                 previous_winner_result = winner['result']
             
-            # Adjust WPN for next cycle
+            # Adjust WPN for next cycle based on NEW RULES
             old_wpn = WPN
-            WPN = self._adjust_wpn(cycle_results, WPN)
+            
+            if self.index_filtering:
+                # NEW WPN ADJUSTMENT LOGIC
+                current_index_filtered_set = set(index_filtered) if index_filtered else set()
+                prev_index_filtered_set = set(previous_index_filtered) if previous_index_filtered else set()
+                
+                filter_changed = current_index_filtered_set != prev_index_filtered_set
+                
+                if filter_changed:
+                    # Rule 1: Index filter changed → Reset WPN to base value
+                    if self.verbose:
+                        logger.info(f"  🔄 Filter changed! Resetting WPN...")
+                    
+                    # Check if we need negative WPN
+                    # Condition: result > target AND all filtered coeffs with W[i]==0 are positive
+                    if winner['result'] > target:
+                        # Check if all available (non-fixed) filtered coefficients are positive
+                        all_positive = True
+                        if index_filtered:
+                            for idx in index_filtered:
+                                if W[idx] == 0 and coefficients_working[idx] <= 0:
+                                    all_positive = False
+                                    break
+                        
+                        if all_positive:
+                            WPN = -1.0  # Use negative WPN
+                            if self.verbose:
+                                logger.info(f"  ⚠️  Result > target AND all filtered coeffs positive → WPN = -1")
+                        else:
+                            WPN = 1.0
+                    else:
+                        WPN = 1.0  # Result < target, use positive
+                else:
+                    # Rule 2: Filter stayed same → Adjust magnitude
+                    if winner['result'] < target:
+                        # Result too low, double WPN to accelerate growth
+                        WPN = WPN * 2
+                        if self.verbose:
+                            logger.info(f"  📈 Same filter, result < target → Double WPN")
+                    else:
+                        # Result too high, halve WPN to fine-tune
+                        WPN = WPN / 2
+                        if self.verbose:
+                            logger.info(f"  📉 Same filter, result > target → Halve WPN")
+                
+                # Update previous_index_filtered for next cycle
+                previous_index_filtered = index_filtered.copy() if index_filtered else None
+                
+                # Apply bounds
+                WPN = np.clip(WPN, self.wpn_bounds[0], self.wpn_bounds[1])
+            else:
+                # Original logic for non-filtering mode
+                WPN = self._adjust_wpn(cycle_results, WPN)
             
             if self.verbose:
                 logger.info(f"  WPN: {old_wpn:.4f} → {WPN:.4f}")
@@ -871,11 +957,17 @@ class WeightCombinationSearch:
                          coefficients: np.ndarray,
                          weights: np.ndarray,
                          combo: np.ndarray,
-                         wpn: float) -> float:
+                         wpn: float,
+                         index_filtered: Optional[List[int]] = None) -> float:
         """
-        Calculate result using core formula.
+        Calculate result using core formula with filtering support.
         
-        Formula: param[i] * (W[i] if W[i]!=0 else (1 if combo[i] else W[i])) * (WPN if combo[i] else 1)
+        Formula: param[i] * weight_mult[i] * wpn_mult[i]
+        
+        where:
+          - If i NOT in index_filtered (fixed weight): weight_mult[i] = W[i], wpn_mult[i] = 1
+          - If i IN index_filtered and combo[i]=True: weight_mult[i] = 1, wpn_mult[i] = WPN  
+          - If i IN index_filtered and combo[i]=False: weight_mult[i] = 0, wpn_mult[i] = 1
         
         Uses Numba JIT if available for ~10-50x speedup.
         
@@ -884,30 +976,49 @@ class WeightCombinationSearch:
             weights: Current weight array
             combo: Boolean combination array
             wpn: Current Weighted Possibility Number
+            index_filtered: Optional list of indices being optimized (None = all)
             
         Returns:
             Calculated result
         """
+        # Create set for fast lookup
+        if index_filtered is not None:
+            filtered_set = set(index_filtered)
+        else:
+            filtered_set = None
+        
         if self.use_numba:
             # Use Numba JIT-compiled version (fast path)
+            # Convert filtered_set to array for Numba (can't use sets)
+            if filtered_set is not None:
+                filtered_mask = np.zeros(len(coefficients), dtype=np.bool_)
+                for idx in filtered_set:
+                    filtered_mask[idx] = True
+            else:
+                filtered_mask = np.ones(len(coefficients), dtype=np.bool_)  # All filtered
+            
             # Ensure arrays are contiguous for Numba
             coefficients = np.ascontiguousarray(coefficients)
             weights = np.ascontiguousarray(weights)
             combo = np.ascontiguousarray(combo, dtype=np.bool_)
-            return _calculate_result_numba(coefficients, weights, combo, wpn)
+            filtered_mask = np.ascontiguousarray(filtered_mask, dtype=np.bool_)
+            return _calculate_result_numba(coefficients, weights, combo, wpn, filtered_mask)
         else:
             # Pure Python fallback
             result = 0.0
             
             for i in range(len(coefficients)):
-                # Weight multiplier
-                if weights[i] != 0:
-                    weight_mult = weights[i]
-                else:
-                    weight_mult = 1 if combo[i] else weights[i]  # 1 if selected, 0 if not
+                # Check if this index is in the filter
+                is_filtered = (filtered_set is None) or (i in filtered_set)
                 
-                # WPN multiplier
-                wpn_mult = wpn if combo[i] else 1
+                if is_filtered:
+                    # This index is being tested - use combo and WPN
+                    weight_mult = 1.0 if combo[i] else 0.0
+                    wpn_mult = wpn if combo[i] else 1.0
+                else:
+                    # Fixed weight (not in current filter) - use W[i] as-is
+                    weight_mult = weights[i]
+                    wpn_mult = 1.0
                 
                 # Calculate contribution
                 result += coefficients[i] * weight_mult * wpn_mult
