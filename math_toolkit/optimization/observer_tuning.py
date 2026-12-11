@@ -290,10 +290,10 @@ class ObserverAdamW(AdamW):
         
         # Run optimization
         theta_copy = theta.copy()
-        temp_optimizer.optimize(X, y, theta_copy, cost_fn, grad_fn)
-        
-        # Return final cost
-        return cost_fn(theta_copy, X, y)
+        optimized_theta = temp_optimizer.optimize(X, y, theta_copy, cost_fn, grad_fn)
+
+        # optimize returns a new vector; theta_copy is not updated in place.
+        return float(cost_fn(optimized_theta, X, y))
     
     def _observer_tune_hyperparameters(self, X, y, theta, cost_fn, grad_fn):
         """

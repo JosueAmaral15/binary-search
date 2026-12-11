@@ -27,23 +27,31 @@ math_toolkit/
     └── nonlinear.py
 ```
 
-### 🆕 **New: WeightCombinationSearch**
-Find optimal weights for linear combinations using combinatorial search + binary refinement:
+### 🔬 WeightCombinationSearch — corrected progressive WPN (research)
+
+The legacy implementation lives in `math_toolkit/binary_search/combinatorial.py`.
+The current, tested Mode A adds a mandatory **all-zero first row**, progressive
+geometric WPN probing, cumulative multiplicative weights, preserved zeros by
+default, and explicit opt-in for negative factors or late initialization.
+
 ```python
 from math_toolkit.binary_search import WeightCombinationSearch
 
-# Find W where: 15*W1 + 47*W2 + (-12)*W3 ≈ 28
-search = WeightCombinationSearch(tolerance=2, max_iter=50)
-weights = search.find_optimal_weights([15, 47, -12], target=28)
-# Result: [0.5, 0.5, 0.125] → 29.5 (within tolerance!)
+wcs = WeightCombinationSearch(
+    weight_mode="A", wpn_strategy="progressive", max_iter=20,
+    allow_negative_wpn=False, late_initialization=False,
+)
+weights, table = wcs.find_optimal_weights(
+    [4, 7], target=19, return_truth_table=True
+)
+print(weights, 4 * weights[0] + 7 * weights[1])
 ```
 
-**Key Features:**
-- Tests all 2^N-1 combinations per cycle (truth table approach)
-- Binary refinement via Weighted Possibility Number (WPN)
-- No learning rate tuning needed
-- Converges faster than gradient descent for weight problems
-- Optional truth table output (DataFrame/CSV)
+See [behavioral contract](docs/WCS_A_PROGRESSIVE_SPEC.md) and
+[reproducible BGT/TSP experiment](experiments/wcs_tsp/README.md).
+The TSP experiments optimize **physical tour cost subject to Hamiltonian
+feasibility**; WCS weights only modify search priorities. Results do not imply
+optimality or superiority over a full-budget A* baseline.
 
 ### 📦 **Clear Module Organization**
 - **math_toolkit.binary_search** - Binary search algorithms with tolerance-based comparisons
