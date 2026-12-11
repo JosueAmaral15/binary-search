@@ -7,7 +7,7 @@ setup(
     install_requires=[
         "numpy>=1.19.0",
     ],
-    python_requires=">=3.7",
+    python_requires=">=3.10",
     author="Josue Amaral",
     description="Comprehensive mathematical optimization and search library with binary search paradigm",
     long_description=open("README.md").read(),
