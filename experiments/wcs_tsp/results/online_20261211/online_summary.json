@@ -1,0 +1,159 @@
+{
+  "config": {
+    "per_group": 8,
+    "seed_bases": [
+      20261211,
+      20361211
+    ],
+    "budgets": [
+      20,
+      40,
+      80
+    ],
+    "slice_expansions": 2,
+    "use_bgt_state_index": true,
+    "cities": [
+      5,
+      6,
+      7,
+      8
+    ],
+    "sparse_rate": 0.17,
+    "graph_seed_formula": "base_seed + 10000*n + 1000*int(sparse) + k",
+    "true_oracle_limit": 8
+  },
+  "by_budget": {
+    "20": {
+      "total": 128,
+      "wcs": {
+        "found": 122,
+        "optimal": 118,
+        "gap_pct_found": 0.3508,
+        "avg_exp": 10.87,
+        "avg_ms": 0.4703
+      },
+      "astar": {
+        "found": 110,
+        "optimal": 110,
+        "gap_pct_found": 0.0,
+        "avg_exp": 10.42,
+        "avg_ms": 0.2383
+      },
+      "shuffled": {
+        "found": 121,
+        "optimal": 116,
+        "gap_pct_found": 0.3256,
+        "avg_exp": 10.68,
+        "avg_ms": 0.4046
+      },
+      "astar_used": {
+        "found": 106,
+        "optimal": 106,
+        "gap_pct_found": 0.0,
+        "avg_exp": 10.38,
+        "avg_ms": 0.2351
+      },
+      "paired_wcs_better": 13,
+      "paired_astar_better": 3,
+      "paired_equal": 112,
+      "wcs_first_mask_zero": 0,
+      "wcs_accepted_updates": 13,
+      "wcs_certified": 106,
+      "astar_certified": 110,
+      "wcs_avg_priority_evaluations": 84.85,
+      "astar_avg_priority_evaluations": 27.73,
+      "avg_bgt_build_ms": 22.2928
+    },
+    "40": {
+      "total": 128,
+      "wcs": {
+        "found": 126,
+        "optimal": 125,
+        "gap_pct_found": 0.1246,
+        "avg_exp": 12.59,
+        "avg_ms": 0.4322
+      },
+      "astar": {
+        "found": 124,
+        "optimal": 124,
+        "gap_pct_found": 0.0,
+        "avg_exp": 11.61,
+        "avg_ms": 0.2595
+      },
+      "shuffled": {
+        "found": 128,
+        "optimal": 126,
+        "gap_pct_found": 0.1835,
+        "avg_exp": 12.34,
+        "avg_ms": 0.4312
+      },
+      "astar_used": {
+        "found": 116,
+        "optimal": 116,
+        "gap_pct_found": 0.0,
+        "avg_exp": 11.52,
+        "avg_ms": 0.2494
+      },
+      "paired_wcs_better": 2,
+      "paired_astar_better": 1,
+      "paired_equal": 125,
+      "wcs_first_mask_zero": 0,
+      "wcs_accepted_updates": 25,
+      "wcs_certified": 122,
+      "astar_certified": 124,
+      "wcs_avg_priority_evaluations": 102.55,
+      "astar_avg_priority_evaluations": 30.8,
+      "avg_bgt_build_ms": 22.2928
+    },
+    "80": {
+      "total": 128,
+      "wcs": {
+        "found": 128,
+        "optimal": 127,
+        "gap_pct_found": 0.0355,
+        "avg_exp": 13.48,
+        "avg_ms": 0.4483
+      },
+      "astar": {
+        "found": 128,
+        "optimal": 128,
+        "gap_pct_found": 0.0,
+        "avg_exp": 12.13,
+        "avg_ms": 0.2752
+      },
+      "shuffled": {
+        "found": 128,
+        "optimal": 128,
+        "gap_pct_found": 0.0,
+        "avg_exp": 13.05,
+        "avg_ms": 0.4446
+      },
+      "astar_used": {
+        "found": 118,
+        "optimal": 118,
+        "gap_pct_found": 0.0,
+        "avg_exp": 12.02,
+        "avg_ms": 0.2624
+      },
+      "paired_wcs_better": 0,
+      "paired_astar_better": 1,
+      "paired_equal": 127,
+      "wcs_first_mask_zero": 0,
+      "wcs_accepted_updates": 25,
+      "wcs_certified": 127,
+      "astar_certified": 128,
+      "wcs_avg_priority_evaluations": 109.08,
+      "astar_avg_priority_evaluations": 32.01,
+      "avg_bgt_build_ms": 22.2928
+    }
+  },
+  "total_rows": 384,
+  "notes": [
+    "Both methods use the same persistent search engine, identical expansion caps, and original physical costs.",
+    "A* at WCS actual expansions is a second, stricter budget control.",
+    "Oracle used ONLY after solutions are obtained. No exact optimality is fed back into WCS.",
+    "A first WCS truth-table slot with zero expansions is a logged evaluation, not a completed independent search.",
+    "The shuffled mask order still begins with zero mask and is subject to stateful, order-dependent evaluation.",
+    "BGT construction is measured separately; timings are local and noisy."
+  ]
+}

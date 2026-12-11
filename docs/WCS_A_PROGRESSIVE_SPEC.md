@@ -63,3 +63,16 @@ PYTHONPATH=.:experiments/wcs_tsp python -m pytest -q \
 
 The repository also retains historical scripts that execute work at import
 time; they are not included in the maintained CI selection pending refactoring.
+
+## Research extension: shared-frontier online TSP policy (2026-12-11)
+
+The WCS-A scalar/truth-table rules above remain authoritative for the
+mathematical optimizer. The experiment
+[`online_wcs.py`](../experiments/wcs_tsp/online_wcs.py) evaluates initial
+mask candidates sequentially on a *shared evolving* BGT/TSP search frontier.
+Because different rows do not see the same initial frontier, that online
+sequence must **not** be interpreted as an independent scalar WCS-A truth table.
+It retains the initial zero mask, q=1, multiplicative committed updates and
+absorbing-zero default, while reweighting only expansion order. See the
+[methodology and limits](research/WCS_TSP_SHARED_FRONTIER_METHOD_2026_12_11.md)
+and [results](research/WCS_TSP_SHARED_FRONTIER_RESULTS_2026_12_11.md).
