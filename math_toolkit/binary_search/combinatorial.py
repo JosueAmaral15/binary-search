@@ -5,9 +5,11 @@ This module implements WeightCombinationSearch, which finds optimal weights
 for linear combinations using exhaustive truth table search combined with
 binary refinement via Weighted Possibility Number (WPN).
 
-The algorithm tests all 2^N-1 combinations at each refinement level, selects
-the best performer, updates weights, and adjusts the search granularity until
-convergence or maximum iterations.
+Two experimental update modes are supported: A (accumulate) and B (replace).
+Mode A seeds weights from the first truth table, then preserves zeros by default.
+Optional late initialization is explicitly opt-in.
+The same candidate transformation is used for evaluation and committing.
+Search is heuristic across WPN cycles; convergence is not guaranteed.
 """
 
 import numpy as np
@@ -17,6 +19,7 @@ import multiprocessing as mp
 from multiprocessing import Pool, Manager, Lock, Event
 from typing import Tuple, List, Dict, Optional, Union, TYPE_CHECKING
 import warnings
+from .wpn_controller import WPNController
 
 # Optional pandas for DataFrame support
 try:
@@ -51,43 +54,28 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 @njit(cache=True)
-def _calculate_result_numba(coefficients, weights, combo, wpn, filtered_mask):
-    """
-    Numba-optimized calculation of result using core formula with filtering support.
-    
-    Formula: param[i] * weight_mult[i] * wpn_mult[i]
-    
-    where:
-      - If filtered_mask[i]=False (fixed weight): weight_mult[i] = W[i], wpn_mult[i] = 1
-      - If filtered_mask[i]=True and combo[i]=True: weight_mult[i] = 1, wpn_mult[i] = WPN  
-      - If filtered_mask[i]=True and combo[i]=False: weight_mult[i] = 0, wpn_mult[i] = 1
-    
-    Args:
-        coefficients: Parameter array (must be contiguous)
-        weights: Current weight array (must be contiguous)
-        combo: Boolean combination array (must be contiguous)
-        wpn: Current Weighted Possibility Number
-        filtered_mask: Boolean array indicating which indices are in filter
-        
-    Returns:
-        Calculated result value
-    """
+def _calculate_result_numba(coefficients, weights, combo, wpn, filtered_mask,
+                            accumulate, initializing=False,
+                            late_initialization=False, late_initialization_base=1.0):
+    """Candidate dot product, using precisely the chosen weight update policy."""
     result = 0.0
-    n = len(coefficients)
-    
-    for i in range(n):
+    for i in range(len(coefficients)):
+        next_weight = weights[i]
         if filtered_mask[i]:
-            # This index is being tested - use combo and WPN
-            weight_mult = 1.0 if combo[i] else 0.0
-            wpn_mult = wpn if combo[i] else 1.0
-        else:
-            # Fixed weight (not in current filter) - use W[i] as-is
-            weight_mult = weights[i]
-            wpn_mult = 1.0
-        
-        # Accumulate result
-        result += coefficients[i] * weight_mult * wpn_mult
-    
+            if accumulate:
+                # First cycle bootstraps a binary truth-table from zero.
+                # Afterward, a zero weight is absorbing by default.
+                if combo[i]:
+                    if initializing:
+                        next_weight = wpn
+                    elif weights[i] != 0.0:
+                        next_weight = weights[i] * wpn
+                    elif late_initialization:
+                        next_weight = late_initialization_base * wpn
+            else:
+                # Mode B: bit=1 overwrites; bit=0 zeros only active indices.
+                next_weight = wpn if combo[i] else 0.0
+        result += coefficients[i] * next_weight
     return result
 
 
@@ -207,12 +195,12 @@ class WeightCombinationSearch:
     """
     Find optimal weights using combinatorial search with binary refinement.
     
-    Uses truth table to test all 2^N-1 combinations at each refinement level,
+    Uses truth table to test 2^N combinations, including the zero mask.
     then applies binary search via Weighted Possibility Number (WPN) to 
     converge on best solution.
     
     Algorithm:
-    1. Test all 2^N-1 combinations (exclude all-zeros)
+    1. Test all 2^N combinations, beginning with the all-zero mask
     2. Find winner (minimum absolute difference)
     3. Update weights based on winner combo
     4. Adjust WPN based on conditional differences
@@ -242,7 +230,7 @@ class WeightCombinationSearch:
     """
     
     def __init__(self, 
-                 tolerance: float = 0,
+                 tolerance: float = 1e-9,
                  max_iter: int = 32,
                  initial_wpn: float = 1.0,
                  wpn_bounds: Tuple[float, float] = (-np.inf, np.inf),
@@ -255,12 +243,24 @@ class WeightCombinationSearch:
                  use_numba: bool = True,
                  parallel: bool = True,
                  n_jobs: int = -1,
-                 index_filtering: bool = False):
+                 index_filtering: bool = False,
+                 weight_mode: str = "A",
+                 late_initialization: bool = False,
+                 late_initialization_base: float = 1.0,
+                 allow_negative_wpn: bool = False,
+                 wpn_strategy: str = "progressive",
+                 min_factor_abs: float = 2.0**-40,
+                 max_factor_abs: float = 2.0**40,
+                 bisection_steps: int = 56,
+                 geometric_steps: int = 18,
+                 return_truth_table: bool = False,
+                 truth_table_format: str = 'dataframe',
+                 truth_table_path: str = 'truth_table.csv'):
         """
         Initialize WeightCombinationSearch.
         
         Args:
-            tolerance: Stop when |result - target| ≤ tolerance. Default: 0
+            tolerance: Stop when |result - target| ≤ tolerance. Default: 1e-9
             max_iter: Maximum number of cycles. Default: 32
             initial_wpn: Starting Weighted Possibility Number. Default: 1.0
             wpn_bounds: (min, max) tuple for WPN bounds. Default: (-inf, inf)
@@ -274,6 +274,10 @@ class WeightCombinationSearch:
             parallel: Enable parallel processing with multiprocessing. Default: True
             n_jobs: Number of parallel workers (-1 = all cores, 1 = no parallelism). Default: -1
             index_filtering: Enable dynamic index filtering (extremes→middle based on proximity). Default: False
+            weight_mode: "A"/"accumulate" (multiplicative retention) or "B"/"replace" (overwrite/reset). Default: "A"
+            late_initialization: Allow a zeroed Mode-A weight to activate after the first cycle. Default: False.
+            late_initialization_base: Activation multiplier for previously zero Mode-A weights (default 1.0).
+                An activated weight becomes late_initialization_base * WPN. Not used in first cycle.
             
         Raises:
             ValueError: If tolerance < 0 or max_iter < 1 or initial_wpn == 0
@@ -307,7 +311,35 @@ class WeightCombinationSearch:
         self.parallel = parallel
         self.n_jobs = n_jobs if n_jobs != -1 else mp.cpu_count()
         self.index_filtering = index_filtering
-        
+        # Legacy 2026-02 constructor options. Modern callers can request the
+        # truth table directly from find_optimal_weights; keep both APIs.
+        if truth_table_format not in ('dataframe', 'csv', 'both'):
+            raise ValueError('truth_table_format must be dataframe, csv or both')
+        self._legacy_return_truth_table = bool(return_truth_table)
+        self._legacy_truth_table_format = truth_table_format
+        self._legacy_truth_table_path = truth_table_path
+        self.truth_table_ = None
+        self.weight_mode = self._normalize_weight_mode(weight_mode)
+        if not isinstance(late_initialization, bool):
+            raise ValueError("late_initialization must be a boolean")
+        if not np.isfinite(late_initialization_base) or late_initialization_base <= 0:
+            raise ValueError("late_initialization_base must be finite and positive")
+        self.late_initialization = late_initialization
+        self.late_initialization_base = float(late_initialization_base)
+        if not isinstance(allow_negative_wpn, bool):
+            raise ValueError("allow_negative_wpn must be boolean")
+        if wpn_strategy not in ("progressive", "adaptive", "geometric", "legacy"):
+            raise ValueError("wpn_strategy must be progressive, adaptive, geometric, or legacy")
+        self.allow_negative_wpn = allow_negative_wpn
+        self.wpn_strategy = wpn_strategy
+        self._wpn_controller = WPNController(
+            allow_negative_wpn=allow_negative_wpn, q_bounds=wpn_bounds,
+            min_abs=min_factor_abs, max_abs=max_factor_abs,
+            bisection_steps=bisection_steps, geometric_steps=geometric_steps)
+        if self.weight_mode == 'A' and self.wpn_strategy != 'legacy':
+            if not self._wpn_controller.allowed(float(initial_wpn)):
+                raise ValueError('initial_wpn is outside permitted WPN domain')
+
         # History tracking
         self.history = {
             'cycles': [],
@@ -317,6 +349,39 @@ class WeightCombinationSearch:
             'filtering_history': []  # Track filtered indices per cycle
         }
     
+    @staticmethod
+    def _normalize_weight_mode(mode: str) -> str:
+        if not isinstance(mode, str):
+            raise ValueError("weight_mode must be 'A'/'accumulate' or 'B'/'replace'")
+        mapping = {"a": "A", "accumulate": "A", "b": "B", "replace": "B"}
+        try:
+            return mapping[mode.strip().lower()]
+        except KeyError:
+            raise ValueError("weight_mode must be 'A'/'accumulate' or 'B'/'replace'") from None
+
+    def set_weight_mode(self, mode: str) -> None:
+        """Select a different experimental policy for subsequent searches."""
+        self.weight_mode = self._normalize_weight_mode(mode)
+
+    def _candidate_weights(self, weights: np.ndarray, combo: np.ndarray,
+                           wpn: float, index_filtered: Optional[List[int]],
+                           initializing: bool = False) -> np.ndarray:
+        """Apply A/B only to active positions; inactive positions remain frozen."""
+        updated = np.array(weights, dtype=float, copy=True)
+        active = range(len(weights)) if index_filtered is None else index_filtered
+        for idx in active:
+            if self.weight_mode == "A":
+                if combo[idx]:
+                    if initializing:
+                        updated[idx] = wpn
+                    elif weights[idx] != 0.0:
+                        updated[idx] = weights[idx] * wpn
+                    elif self.late_initialization:
+                        updated[idx] = self.late_initialization_base * wpn
+            else:
+                updated[idx] = wpn if combo[idx] else 0.0
+        return updated
+
     def find_optimal_weights(self,
                             coefficients: Union[List[float], np.ndarray],
                             target: float,
@@ -324,7 +389,39 @@ class WeightCombinationSearch:
                             max_iter: Optional[int] = None,
                             return_truth_table: bool = False,
                             save_csv: bool = False,
-                            csv_filename: str = 'truth_table.csv') -> Union[np.ndarray, Tuple]:
+                            csv_filename: str = 'truth_table.csv',
+                            weight_mode: Optional[str] = None,
+                            wpn_strategy: Optional[str] = None) -> Union[np.ndarray, Tuple]:
+        """Optimize weights; preserve old constructor-based truth-table API.
+
+        Explicit method return_truth_table=True returns (weights, table).
+        The legacy constructor switch instead saves the table to
+        ``truth_table_`` and returns only weights.
+        """
+        legacy = self._legacy_return_truth_table and not return_truth_table
+        want_table = return_truth_table or legacy
+        want_csv = save_csv or (legacy and self._legacy_truth_table_format in ('csv', 'both'))
+        filename = (self._legacy_truth_table_path if legacy and not save_csv
+                    else csv_filename)
+        out = self._find_optimal_weights_impl(
+            coefficients, target, tolerance, max_iter, want_table,
+            want_csv, filename, weight_mode, wpn_strategy)
+        if want_table:
+            self.truth_table_ = out[1]
+        if legacy:
+            return out[0]
+        return out
+
+    def _find_optimal_weights_impl(self,
+                            coefficients: Union[List[float], np.ndarray],
+                            target: float,
+                            tolerance: Optional[float] = None,
+                            max_iter: Optional[int] = None,
+                            return_truth_table: bool = False,
+                            save_csv: bool = False,
+                            csv_filename: str = 'truth_table.csv',
+                            weight_mode: Optional[str] = None,
+                            wpn_strategy: Optional[str] = None) -> Union[np.ndarray, Tuple]:
         """
         Find optimal weights W such that coefficients · W ≈ target.
         
@@ -336,6 +433,7 @@ class WeightCombinationSearch:
             return_truth_table: Return full truth table. Default: False
             save_csv: Save truth table to CSV file. Default: False
             csv_filename: CSV filename if save_csv=True. Default: 'truth_table.csv'
+            weight_mode: Optional override 'A' or 'B' for this and subsequent calls.
             
         Returns:
             weights: Array [W1, W2, ..., WN] of optimal weights
@@ -353,6 +451,12 @@ class WeightCombinationSearch:
             >>> weights = search.find_optimal_weights([10, 20, 30], target=60, 
             ...                                        tolerance=1, max_iter=100)
         """
+        if weight_mode is not None:
+            self.set_weight_mode(weight_mode)
+        if wpn_strategy is not None:
+            if wpn_strategy not in ('progressive', 'adaptive', 'geometric', 'legacy'):
+                raise ValueError('Unknown wpn_strategy')
+            self.wpn_strategy = wpn_strategy
         # Use method parameters if provided, otherwise use instance defaults
         tolerance = tolerance if tolerance is not None else self.tolerance
         max_iter = max_iter if max_iter is not None else self.max_iter
@@ -362,12 +466,28 @@ class WeightCombinationSearch:
             raise ValueError(f"tolerance must be non-negative, got {tolerance}")
         if max_iter < 1:
             raise ValueError(f"max_iter must be at least 1, got {max_iter}")
+        # Fresh history for each independent experiment.
+        self.history = {"cycles": [], "wpn_evolution": [],
+                        "best_delta_evolution": [], "early_stops": [],
+                        "filtering_history": [], "best_result": None,
+                        "best_error": None, "converged": False,
+                        "weight_mode": self.weight_mode,
+                        "late_initialization": self.late_initialization}
+        if not np.isfinite(float(target)):
+            raise ValueError("target must be finite")
+        if not np.isfinite(self.initial_wpn):
+            raise ValueError("initial_wpn must be finite")
         # Input validation
-        coefficients = np.array(coefficients, dtype=float)
+        coefficients = np.asarray(coefficients, dtype=float)
+        if coefficients.ndim != 1:
+            raise ValueError("coefficients must be a 1D vector")
+        if not np.all(np.isfinite(coefficients)):
+            raise ValueError("coefficients must all be finite")
         if len(coefficients) == 0:
             raise ValueError("coefficients cannot be empty")
-        if np.allclose(coefficients, 0):
-            raise ValueError("coefficients cannot be all zeros")
+        if not np.any(coefficients != 0.0):
+            if not (self.weight_mode == 'A' and self.wpn_strategy == 'progressive' and abs(target) <= tolerance):
+                raise ValueError("all-zero coefficients cannot reach a nonzero target")
         
         n_params = len(coefficients)
         
@@ -396,12 +516,31 @@ class WeightCombinationSearch:
             if self.index_filtering:
                 logger.info(f"  Sorted coefficients: {coefficients_working}")
         
+        # WCS-A adaptive engine: first cycle builds a binary truth table;
+        # subsequent cycles propose one WPN, then evaluate a single table.
+        # Legacy mode and B remain accessible for compatibility/research.
+        if self.weight_mode == 'A' and self.wpn_strategy == 'progressive':
+            return self._find_progressive(
+                coefficients_working, target, float(tolerance), int(max_iter),
+                return_truth_table, save_csv, csv_filename,
+                inverse_sort_indices)
+        if self.weight_mode == 'A' and self.wpn_strategy != 'legacy':
+            return self._find_adaptive(
+                coefficients_working, target, float(tolerance), int(max_iter),
+                return_truth_table, save_csv, csv_filename,
+                inverse_sort_indices)
+
         # Initialize
         W = np.zeros(n_params)
         WPN = self.initial_wpn
         truth_table = []
         previous_winner_result = 0.0  # Track previous cycle's winner result for filtering
         previous_index_filtered = None  # Track previous cycle's filtered indices
+        best_global_weights = W.copy()
+        best_global_error = abs(float(target))
+        best_global_result = 0.0
+        def output_weights(w):
+            return w.copy() if inverse_sort_indices is None else w[inverse_sort_indices].copy()
         
         # Main search loop
         for cycle in range(max_iter):
@@ -418,7 +557,10 @@ class WeightCombinationSearch:
                 index_filtered = _calculate_index_filtered(target, current_result, n_params)
                 
                 # Filter to valid indices only (0 to n_params-1)
-                index_filtered = [idx for idx in index_filtered if 0 <= idx < n_params]
+                index_filtered = list(dict.fromkeys(idx for idx in index_filtered if 0 <= idx < n_params))
+                if not index_filtered:
+                    # Explicit fallback, never silently equate an empty filter to None.
+                    index_filtered = list(range(n_params))
                 
                 # Store in history
                 self.history['filtering_history'].append({
@@ -447,7 +589,7 @@ class WeightCombinationSearch:
             # If filtering enabled, generate for filtered space
             if self.adaptive_sampling and n_params_filtered > self.sampling_threshold:
                 # ADAPTIVE SAMPLING MODE for large N
-                combos = self._generate_sampled_combinations(n_params, coefficients_working if not index_filtered else coefficients_working[index_filtered], self.sample_size, self.sampling_strategy, index_filtered)
+                combos = self._generate_sampled_combinations(n_params, coefficients_working, self.sample_size, self.sampling_strategy, index_filtered)
                 if self.verbose:
                     logger.info(f"  🎯 Adaptive sampling: testing {len(combos):,} of {2**n_params_filtered-1:,} combinations")
             else:
@@ -466,8 +608,11 @@ class WeightCombinationSearch:
             
             for line_num, combo in enumerate(combos):
                 # Calculate result using core formula
-                result = self._calculate_result(coefficients_working, W, combo, WPN, index_filtered)
+                result = self._calculate_result(coefficients_working, W, combo, WPN, index_filtered,
+                                                initializing=(cycle == 0))
                 
+                if not np.isfinite(result):
+                    continue  # Never let inf/nan win or contaminate the search.
                 # Calculate differences
                 delta_abs = abs(result - target)
                 delta_cond = result - target
@@ -487,17 +632,21 @@ class WeightCombinationSearch:
                 truth_table.append({
                     'cycle': cycle + 1,
                     'line': line_num + 1,
-                    'combo': tuple(combo),
+                    'combo': tuple(combo),  # Working (sorted) order when filtering
+                    'combo_original': tuple(combo if inverse_sort_indices is None else combo[inverse_sort_indices]),
                     'weights_before': W.copy(),
                     'wpn': WPN,
                     'result': result,
                     'delta_abs': delta_abs,
                     'delta_cond': delta_cond,
-                    'is_winner': False
+                    'is_winner': False,
+                    'weight_mode': self.weight_mode,
+                    'initializing': cycle == 0,
+                    'late_initialization': self.late_initialization
                 })
                 
                 # SELECTION SORT PATTERN: Track best winner during iteration
-                if delta_abs < best_delta or (delta_abs == best_delta and result > best_winner['result'] if best_winner else False):
+                if delta_abs < best_delta or (delta_abs == best_delta and (best_winner is None or result > best_winner['result'])):
                     # New best found (or tie-break: prefer result > target)
                     best_delta = delta_abs
                     best_winner = combo_data
@@ -507,6 +656,13 @@ class WeightCombinationSearch:
                     if delta_abs == best_delta:
                         logger.info(f"    ✓ New best!")
                 
+                # Retain the best *committed* candidate across cycles, even if
+                # subsequent WPN adjustments worsen the approximation.
+                if delta_abs < best_global_error:
+                    best_global_error = float(delta_abs)
+                    best_global_result = float(result)
+                    best_global_weights = self._candidate_weights(W, combo, WPN, index_filtered,
+                                                                   initializing=(cycle == 0))
                 # INTRA-CYCLE EARLY STOPPING
                 if self.early_stopping and delta_abs <= tolerance:
                     early_stopped = True
@@ -522,8 +678,11 @@ class WeightCombinationSearch:
                     
                     break  # Exit combo loop immediately
             
-            # Winner is already tracked! No need to search again
+            # Winner is already tracked! No need to search again.
             winner = best_winner
+            if winner is None:
+                break  # All candidates non-finite; retain best previous candidate.
+
             
             # Mark winner in truth table
             if winner:
@@ -549,67 +708,29 @@ class WeightCombinationSearch:
             self.history['wpn_evolution'].append(WPN)
             self.history['best_delta_evolution'].append(winner['delta_abs'])
             
-            # Check convergence
+            # Commit exactly the same candidate used to evaluate each truth-table row.
+            W = self._candidate_weights(W, winner['combo'], WPN, index_filtered,
+                                        initializing=(cycle == 0))
+            committed_result = float(np.dot(coefficients_working, W))
+            if not np.isclose(committed_result, winner['result'], atol=1e-9, rtol=1e-12):
+                raise ArithmeticError("Candidate evaluation and committed weights disagree")
             if winner['delta_abs'] <= tolerance:
-                if self.verbose:
-                    logger.info(f"\n✅ Converged! Δ={winner['delta_abs']:.4f} ≤ {tolerance}")
-                
-                # Update weights one final time
-                # Only update weights for indices in the filter
-                if self.index_filtering and index_filtered:
-                    # Filtering mode: only update filtered indices
-                    for idx in index_filtered:
-                        if winner['combo'][idx]:
-                            if W[idx] == 0:
-                                W[idx] = 1
-                            W[idx] *= WPN
-                else:
-                    # No filtering: update all
-                    for i in range(n_params):
-                        if winner['combo'][i]:
-                            if W[i] == 0:
-                                W[i] = 1
-                            W[i] *= WPN
-                
-                # Save truth table if requested
+                self.history['converged'] = True
+                self.history['best_error'] = float(winner['delta_abs'])
+                self.history['best_result'] = committed_result
                 if save_csv:
                     self._save_truth_table_csv(truth_table, csv_filename)
-                
+                result_weights = output_weights(W)
                 if return_truth_table:
-                    df = self._format_truth_table(truth_table)
-                    return W, df
-                
-                return W
-            
-            # Update weights based on winner (if not converged)
-            # Only update weights for indices in the filter
-            if self.index_filtering and index_filtered:
-                # Filtering mode: only update filtered indices
-                for idx in index_filtered:
-                    if winner['combo'][idx]:
-                        # This filtered index was selected in winner combo
-                        if W[idx] == 0:
-                            # First time selected, initialize to 1
-                            W[idx] = 1
-                        # Now multiply by WPN
-                        W[idx] *= WPN
-                # Fixed indices (not in filter) keep their weights unchanged
-            else:
-                # No filtering: update all indices as before
-                for i in range(n_params):
-                    if winner['combo'][i]:
-                        if W[i] == 0:
-                            # First time selected, initialize to 1
-                            W[i] = 1
-                        # Now multiply by WPN
-                        W[i] *= WPN
-            
+                    return result_weights, self._format_truth_table(truth_table)
+                return result_weights
+
             if self.verbose:
                 logger.info(f"  Updated weights: W={W}")
             
             # Update previous_winner_result for next cycle's filtering
             if self.index_filtering:
-                previous_winner_result = winner['result']
+                previous_winner_result = committed_result
             
             # Adjust WPN for next cycle based on NEW RULES
             old_wpn = WPN
@@ -667,24 +788,499 @@ class WeightCombinationSearch:
                 # Original logic for non-filtering mode
                 WPN = self._adjust_wpn(cycle_results, WPN)
             
+            if not np.isfinite(WPN) or WPN == 0.0:
+                if self.verbose:
+                    logger.warning("Stopping: WPN reached zero or non-finite value")
+                break
             if self.verbose:
                 logger.info(f"  WPN: {old_wpn:.4f} → {WPN:.4f}")
         
-        # Max iterations reached
+        # Exhaustion or numerical stop: return the best actual candidate observed.
+        self.history['best_error'] = best_global_error
+        self.history['best_result'] = best_global_result
         if self.verbose:
-            logger.warning(f"\n⚠️  Max iterations ({self.max_iter}) reached without convergence")
-            logger.info(f"  Best Δ achieved: {winner['delta_abs']:.4f}")
-        
-        # Save truth table if requested
+            logger.warning("Search stopped without meeting tolerance; best Δ=%s", best_global_error)
         if save_csv:
             self._save_truth_table_csv(truth_table, csv_filename)
-        
+        result_weights = output_weights(best_global_weights)
         if return_truth_table:
-            df = self._format_truth_table(truth_table)
-            return W, df
-        
-        return W
-    
+            return result_weights, self._format_truth_table(truth_table)
+        return result_weights
+
+
+    def _find_progressive(self, coefficients: np.ndarray, target: float,
+                          tolerance: float, max_iter: int, return_truth_table: bool,
+                          save_csv: bool, csv_filename: str,
+                          inverse_sort_indices: Optional[np.ndarray]):
+        """WCS-A with observable geometric WPN trials before bisection.
+
+        The FIRST row of the FIRST truth table is always the all-zero mask
+        evaluated on W=0 with WPN=1. It is an immediately valid solution for
+        target=0. For a nonzero target, initialization must select a nonempty
+        mask even if the zero row has lower residual: otherwise every weight
+        would remain permanently zero under conventional multiplication.
+
+        In each later cycle the committed weights are *frozen* while WPN
+        trials inspect complete truth tables: 2,4,... or .5,.25,... (and
+        optional negative factors). Upon finding a target crossing for a
+        FIXED mask, we bisect that factor interval. Trials never mutate W.
+        Exactly one winning mask and factor are committed per outer cycle.
+        This distinction keeps the bisection mathematically meaningful.
+        """
+        n = len(coefficients)
+        W = np.zeros(n, dtype=float)
+        truth_table = []
+        self.history = dict(
+            cycles=[], wpn_evolution=[], best_delta_evolution=[],
+            early_stops=[], filtering_history=[], cycle_details=[],
+            controller_probes=[], wpn_trials=[], best_result=0.0,
+            best_error=abs(float(target)), converged=False,
+            weight_mode='A', allow_negative_wpn=self.allow_negative_wpn,
+            late_initialization=self.late_initialization,
+            wpn_strategy='progressive', stop_reason='max_iter')
+        previous_filter = None
+        probe_serial = 0
+        eps = max(1e-14, tolerance * 1e-5)
+
+        def filter_indices(cycle, result):
+            nonlocal previous_filter
+            if self.index_filtering:
+                raw = _calculate_index_filtered(target, result, n)
+                indices = list(dict.fromkeys(int(i) for i in raw if 0 <= int(i) < n))
+                if not indices:
+                    indices = list(range(n))
+            else:
+                indices = list(range(n))
+            fallback = False
+            if cycle > 0 and not self.late_initialization:
+                active = [i for i in indices if W[i] != 0.0]
+                if not active:
+                    active = [i for i in range(n) if W[i] != 0.0]
+                    fallback = bool(active)
+                indices = active
+            self.history['filtering_history'].append(dict(
+                cycle=cycle+1, result=float(result), index_filtered=indices[:],
+                num_filtered=len(indices), fallback_to_active=fallback,
+                changed=(previous_filter is not None and indices != previous_filter)))
+            previous_filter = indices[:]
+            return indices
+
+        def possible_masks(indices):
+            zero = np.zeros(n, dtype=bool)
+            if not indices:
+                return [zero]
+            if self.adaptive_sampling and len(indices) > self.sampling_threshold:
+                rest = self._generate_sampled_combinations(
+                    n, coefficients, self.sample_size, self.sampling_strategy, indices)
+            else:
+                rest = self._generate_combinations(n, indices)
+            # Always put the zero mask first, even if sampling is used.
+            return [zero] + [m for m in rest if np.any(m)]
+
+        def test_table(cycle, q, stage, indices, masks, initializing=False):
+            nonlocal probe_serial
+            assert self._wpn_controller.allowed(float(q))
+            probe_serial += 1
+            local_rows = []
+            best = None
+            for j, mask in enumerate(masks):
+                candidate = self._candidate_weights(
+                    W, mask, q, indices, initializing=initializing)
+                if not np.isfinite(candidate).all():
+                    continue
+                value = float(np.dot(coefficients, candidate))
+                if not np.isfinite(value):
+                    continue
+                error = abs(value-target)
+                mask_str = ''.join(str(int(x)) for x in mask)
+                combo_orig = (tuple(bool(x) for x in mask) if inverse_sort_indices is None
+                              else tuple(bool(x) for x in mask[inverse_sort_indices]))
+                row = dict(cycle=cycle+1, probe=probe_serial, stage=stage,
+                           line=j, combo=tuple(bool(x) for x in mask),
+                           combo_original=combo_orig,
+                           mask=mask_str, weights_before=W.copy(),
+                           weights_after=candidate.copy(), wpn=float(q),
+                           result=value, delta_abs=float(error),
+                           delta_cond=float(value-target), is_winner=False,
+                           accepted=False, initializing=initializing,
+                           weight_mode='A', late_initialization=self.late_initialization)
+                truth_table.append(row)
+                local_rows.append(row)
+                # First q=1 table includes zero, but a nonzero target must
+                # activate at least one coefficient to permit refinement.
+                can_choose = not(initializing and abs(target) > tolerance and
+                                 (not np.any(mask) or
+                                  not np.any(np.logical_and(mask, coefficients != 0))))
+                if can_choose:
+                    score = (error, int(np.sum(mask)), mask_str)
+                    if best is None or score < best[0]:
+                        best = (score, row)
+            self.history['wpn_trials'].append(dict(
+                cycle=cycle+1, probe=probe_serial, stage=stage, wpn=float(q),
+                rows_evaluated=len(local_rows), best_error=(None if best is None else best[0][0]),
+                best_mask=(None if best is None else best[1]['mask'])))
+            return (None if best is None else best[1]), local_rows
+
+        def commit(cycle, row, indices):
+            nonlocal W
+            row['is_winner'] = True
+            row['accepted'] = True
+            old = W.copy()
+            W = row['weights_after'].copy()
+            computed = float(np.dot(coefficients, W))
+            if not np.isclose(computed, row['result'], rtol=1e-12, atol=1e-10):
+                raise ArithmeticError('Candidate evaluation and commit disagree')
+            err = abs(computed-target)
+            self.history['cycles'].append(cycle+1)
+            self.history['wpn_evolution'].append(row['wpn'])
+            self.history['best_delta_evolution'].append(err)
+            self.history['cycle_details'].append(dict(
+                cycle=cycle+1, wpn=row['wpn'], weights_before=old.tolist(),
+                weights_after=W.tolist(), mask=row['mask'], result=computed,
+                error=err, indices=indices[:],
+                probes_used=len([p for p in self.history['wpn_trials'] if p['cycle']==cycle+1])))
+            self.history['best_result'] = computed
+            self.history['best_error'] = err
+            if err <= tolerance:
+                self.history['converged'] = True
+                self.history['stop_reason'] = 'tolerance'
+            return computed
+
+        def finalize():
+            w_final = W.copy() if inverse_sort_indices is None else W[inverse_sort_indices].copy()
+            if save_csv:
+                self._save_truth_table_csv(truth_table,csv_filename)
+            if return_truth_table:
+                return w_final, self._format_truth_table(truth_table)
+            return w_final
+
+        # Mandatory FIRST truth table: q=1, W=0, 00...0 is row zero.
+        indices = filter_indices(0, 0.0)
+        masks = possible_masks(indices)
+        if not self._wpn_controller.allowed(float(self.initial_wpn)):
+            self.history['stop_reason']='initial_factor_out_of_bounds'
+            return finalize()
+        initial_best, initial_rows = test_table(
+            0, float(self.initial_wpn), 'initialization', indices, masks, initializing=True)
+        zero_row = initial_rows[0] if initial_rows else None
+        if zero_row is not None and abs(target) <= tolerance:
+            commit(0, zero_row, indices)
+            return finalize()
+        if initial_best is None:
+            self.history['stop_reason']='no_initial_mask'
+            return finalize()
+        commit(0, initial_best, indices)
+        if self.history['converged'] or max_iter == 1:
+            return finalize()
+
+        ctl=self._wpn_controller
+        # Powers belong to accepted WPN iterations, not merely to hidden
+        # factor proposals. A successful q=2 is COMMITTED before trying q=4.
+        power_indices = {'growth':1, 'decay':1, 'negative_growth':1, 'negative_decay':1}
+        for cycle in range(1,max_iter):
+            r0=float(np.dot(coefficients,W))
+            if abs(r0-target) <= tolerance:
+                self.history['converged']=True
+                self.history['stop_reason']='tolerance'
+                break
+            indices = filter_indices(cycle, r0)
+            masks = possible_masks(indices)
+            if len(masks)==1:
+                self.history['stop_reason']='no_active_weights'
+                break
+            # Sign analysis is used ONLY to choose the exploration direction,
+            # NEVER to jump to the analytically optimal factor.
+            slopes = []
+            for mask in masks[1:]:
+                c = 0.0
+                shift = 0.0
+                for i,bit in enumerate(mask):
+                    if bit:
+                        if W[i] != 0:
+                            c += coefficients[i] * W[i]
+                        elif self.late_initialization:
+                            c += coefficients[i] * self.late_initialization_base
+                            shift += coefficients[i] * self.late_initialization_base
+                if c:
+                    # For late activation: R(q) = R0 + shift + (q-1)*slope.
+                    # Ordinary WCS-A always has shift = 0.
+                    slopes.append((mask,float(c),float(shift)))
+            if not slopes:
+                self.history['stop_reason']='no_effective_masks'
+                break
+            delta=target-r0
+            directions=[]
+            # A positive-factor root may lie in (1,inf) or (0,1).
+            roots = []
+            for _,c,shift in slopes:
+                root = 1.0 + (target-r0-shift)/c
+                if np.isfinite(root) and ctl.allowed(float(root)):
+                    roots.append(float(root))
+            if any(q>1 for q in roots): directions.append('growth')
+            if any(0<q<1 for q in roots): directions.append('decay')
+            if any(q<=-1 for q in roots): directions.append('negative_growth')
+            if any(-1<q<0 for q in roots): directions.append('negative_decay')
+            # When exact root lies outside allowed domain, still probe toward
+            # the closest feasible boundary (useful for bounded WPN cycles).
+            if not directions:
+                if any((target-r0-shift)*c>0 for _,c,shift in slopes): directions.append('growth')
+                if any((target-r0-shift)*c<0 for _,c,shift in slopes): directions.append('decay')
+                if self.allow_negative_wpn and not any(x.startswith('negative') for x in directions):
+                    directions.append('negative_growth')
+            if not directions:
+                self.history['stop_reason']='no_factor_direction'
+                break
+
+            best = None
+            bracket = None
+            probes_for_cycle=0
+            committed_geometric = False
+            # Each trial means one complete truth table on the SAME W.
+            for direction in directions:
+                prev_q = -1.0 if direction.startswith('negative') else 1.0
+                for k in range(power_indices[direction],ctl.geometric_steps+1):
+                    if direction=='growth': q=2.0**k
+                    elif direction=='decay': q=2.0**-k
+                    elif direction=='negative_growth': q=-(2.0**(k-1))
+                    else: q=-(2.0**-(k-1))
+                    if not ctl.allowed(q):
+                        # Once bounds exclude this branch, further powers of
+                        # two cannot re-enter the allowed interval.
+                        break
+                    table_best, rows = test_table(cycle,q,'geometric_'+direction,indices,masks)
+                    probes_for_cycle+=1
+                    if table_best is not None:
+                        score=(table_best['delta_abs'],int(sum(table_best['combo'])),probes_for_cycle)
+                        if best is None or score<best[0]: best=(score,table_best)
+                        if table_best['delta_abs'] < abs(r0-target) - eps:
+                            # This is an actual accepted WCS iteration,
+                            # not an uncommitted exploratory approximation.
+                            committed_geometric = True
+                            next_k = k+1
+                            if direction=='growth': next_q=2.0**next_k
+                            elif direction=='decay': next_q=2.0**-next_k
+                            elif direction=='negative_growth': next_q=-(2.0**(next_k-1))
+                            else: next_q=-(2.0**-(next_k-1))
+                            # Per-cycle WPN bounds must not permanently stall
+                            # cumulative multiplication: repeat the largest
+                            # allowed geometric factor when the next exceeds
+                            # the configured bounds.
+                            power_indices[direction] = next_k if ctl.allowed(next_q) else k
+                            break
+                    # Find a SIGN CHANGE for one fixed mask. Do not bisect
+                    # the envelope min_b |R_b(q)-target| (non-monotone).
+                    for mask,c,shift in slopes:
+                        base_val=r0+shift+(prev_q-1.0)*c
+                        trial_val=r0+shift+(q-1.0)*c
+                        if (base_val-target)*(trial_val-target)<=0:
+                            bracket=(float(prev_q),float(q),mask.copy(),float(c),float(shift))
+                            break
+                    if bracket is not None: break
+                    prev_q=q
+                if committed_geometric or bracket is not None: break
+
+            if bracket is not None and not committed_geometric:
+                lo,hi,ref_mask,c,shift=bracket
+                if lo>hi: lo,hi=hi,lo
+                flo=r0+shift+(lo-1)*c-target
+                # Bisect ONLY the crossing function of the fixed mask.
+                for j in range(ctl.bisection_steps):
+                    mid=(lo+hi)*0.5
+                    if mid in (lo,hi) or not ctl.allowed(mid):
+                        break
+                    table_best, rows = test_table(cycle,mid,'bisection',indices,masks)
+                    probes_for_cycle+=1
+                    if table_best is not None:
+                        score=(table_best['delta_abs'],int(sum(table_best['combo'])),probes_for_cycle)
+                        if best is None or score<best[0]: best=(score,table_best)
+                    fm=r0+shift+(mid-1)*c-target
+                    if fm==0 or (best is not None and best[0][0]<=tolerance):
+                        break
+                    if (flo<=0<=fm) or (flo>=0>=fm): hi=mid
+                    else: lo,flo=mid,fm
+            self.history['controller_probes'].append(dict(
+                cycle=cycle+1, directions=directions, geometric_bracket_found=bracket is not None,
+                committed_geometric=committed_geometric,
+                proposals_tested=probes_for_cycle, strategy='progressive'))
+            if best is None or best[0][0]>=abs(r0-target)-eps:
+                self.history['stop_reason']='no_improvement'
+                break
+            commit(cycle,best[1],indices)
+            if self.history['converged']:
+                break
+        return finalize()
+
+    def _find_adaptive(self, coefficients: np.ndarray, target: float,
+                       tolerance: float, max_iter: int, return_truth_table: bool,
+                       save_csv: bool, csv_filename: str,
+                       inverse_sort_indices: Optional[np.ndarray]):
+        """Sign-aware WPN controller for cumulative Mode A.
+
+        Each accepted iteration has a single WPN shared across its truth table.
+        The factor proposal stage keeps weights frozen; it uses geometric
+        bracketing and bisection for *fixed masks*, then evaluates a complete
+        single-factor truth table before committing. No claim of TSP optimality.
+        """
+        W = np.zeros(len(coefficients), dtype=float)
+        truth_table = []
+        best_w = None
+        best_error = float('inf')
+        best_result = None
+        previous_filter = None
+        self.history = dict(cycles=[], wpn_evolution=[], best_delta_evolution=[],
+                            early_stops=[], filtering_history=[], cycle_details=[],
+                            controller_probes=[], best_result=None, best_error=None,
+                            converged=False, weight_mode='A',
+                            allow_negative_wpn=self.allow_negative_wpn,
+                            late_initialization=self.late_initialization,
+                            wpn_strategy=self.wpn_strategy, stop_reason='max_iter')
+
+        def indices_for_cycle(cycle, current_result):
+            nonlocal previous_filter
+            if self.index_filtering:
+                requested = list(dict.fromkeys(
+                    int(i) for i in _calculate_index_filtered(target, current_result, len(W))
+                    if 0 <= i < len(W)))
+            else:
+                requested = list(range(len(W)))
+            if not requested:
+                requested = list(range(len(W)))
+            fallback = False
+            if cycle > 0 and not self.late_initialization:
+                requested_active = [i for i in requested if W[i] != 0]
+                if not requested_active:
+                    # Changing the filter never revives zero weights. Fall back
+                    # to weights already active, and record this explicitly.
+                    requested_active = [i for i, weight in enumerate(W) if weight != 0]
+                    fallback = bool(requested_active)
+                requested = requested_active
+            self.history['filtering_history'].append(dict(
+                cycle=cycle+1, result=float(current_result),
+                index_filtered=requested.copy(), num_filtered=len(requested),
+                fallback_to_active=fallback,
+                changed=(previous_filter is not None and requested != previous_filter)))
+            previous_filter = requested.copy()
+            return requested
+
+        def eligible_combos(indices):
+            if not indices:
+                return []
+            if self.adaptive_sampling and len(indices) > self.sampling_threshold:
+                return self._generate_sampled_combinations(
+                    len(W),coefficients,self.sample_size,self.sampling_strategy,indices)
+            return self._generate_combinations(len(W),indices)
+
+        for cycle in range(max_iter):
+            current_result = float(np.dot(coefficients, W))
+            filt = indices_for_cycle(cycle, current_result)
+            if not filt:
+                self.history['stop_reason'] = 'no_active_weights'
+                break
+            combos = eligible_combos(filt)
+            if not combos:
+                self.history['stop_reason'] = 'no_combinations'
+                break
+
+            controller = dict(proposals_tested=0, bisection_probes=0,
+                              baseline_result=current_result, strategy='initialization')
+            proposal = None
+            if cycle == 0:
+                q = float(self.initial_wpn)
+            else:
+                proposal, controller = self._wpn_controller.choose(
+                    coefficients=coefficients,weights=W,target=float(target),
+                    masks=combos,strategy=self.wpn_strategy,
+                    late_initialization=self.late_initialization,
+                    late_base=self.late_initialization_base)
+                if proposal is None or not self._wpn_controller.allowed(proposal.q):
+                    self.history['stop_reason'] = 'no_valid_factor'
+                    break
+                q = float(proposal.q)
+            controller.update(cycle=cycle+1, wpn=q,
+                              proposed_mask=None if proposal is None else
+                              ''.join(str(int(b)) for b in proposal.mask),
+                              factor_method='initialization' if proposal is None else proposal.method)
+            self.history['controller_probes'].append(controller)
+
+            winner = None
+            winner_index = None
+            rows_tested = 0
+            for row_idx, combo in enumerate(combos):
+                value = self._calculate_result(coefficients, W, combo, q, filt,
+                                               initializing=(cycle == 0))
+                if not np.isfinite(value):
+                    continue
+                error = abs(value-target)
+                candidate = self._candidate_weights(W, combo, q, filt,
+                                                    initializing=(cycle == 0))
+                if not np.all(np.isfinite(candidate)):
+                    continue
+                if not np.isclose(np.dot(coefficients,candidate),value,
+                                  rtol=1e-11,atol=1e-10):
+                    raise ArithmeticError('WPN proposal/evaluation/commit mismatch')
+                combo_orig = (tuple(combo) if inverse_sort_indices is None
+                              else tuple(combo[inverse_sort_indices]))
+                row = dict(cycle=cycle+1,line=row_idx+1,combo=tuple(combo),
+                           combo_original=combo_orig,weights_before=W.copy(),
+                           weights_after=candidate.copy(),wpn=q,result=float(value),
+                           delta_abs=float(error),delta_cond=float(value-target),
+                           is_winner=False,weight_mode='A',
+                           initializing=(cycle==0),
+                           late_initialization=self.late_initialization)
+                truth_table.append(row)
+                rows_tested += 1
+                if winner is None or (error,-value) < (winner['delta_abs'],-winner['result']):
+                    winner = row
+                    winner_index = len(truth_table)-1
+                if self.early_stopping and error <= tolerance:
+                    self.history['early_stops'].append(dict(
+                        cycle=cycle+1, line=row_idx+1,
+                        tested_combos=rows_tested,total_combos=len(combos)))
+                    break
+            if winner is None:
+                self.history['stop_reason'] = 'no_finite_candidates'
+                break
+
+            old_error = abs(current_result-target)
+            if cycle > 0 and winner['delta_abs'] >= old_error - 1e-14*max(1.0,abs(target)):
+                # Keep the last committed state; all nonzero masks worsened or
+                # failed to improve. In particular, zero weights remain locked.
+                self.history['stop_reason'] = 'no_improvement'
+                break
+            truth_table[winner_index]['is_winner'] = True
+            W = winner['weights_after'].copy()
+            committed_result = float(np.dot(coefficients, W))
+            committed_error = abs(committed_result-target)
+            if best_w is None or committed_error < best_error:
+                best_w, best_error, best_result = W.copy(), committed_error, committed_result
+            self.history['cycles'].append(cycle+1)
+            self.history['wpn_evolution'].append(q)
+            self.history['best_delta_evolution'].append(committed_error)
+            self.history['cycle_details'].append(dict(
+                cycle=cycle+1,wpn=q,weights_before=winner['weights_before'].tolist(),
+                weights_after=W.tolist(),mask=''.join(str(int(b)) for b in winner['combo']),
+                result=committed_result,error=committed_error,indices=filt.copy(),
+                evaluated=rows_tested))
+            if committed_error <= tolerance:
+                self.history['converged']=True
+                self.history['stop_reason']='tolerance'
+                break
+        if best_w is None:
+            # No feasible initialization candidate. This is a documented
+            # search failure, not an asserted optimum.
+            best_w = W.copy()
+            best_result = float(np.dot(coefficients,W))
+            best_error = abs(best_result-target)
+        self.history['best_result'] = float(best_result)
+        self.history['best_error'] = float(best_error)
+        result_w = (best_w.copy() if inverse_sort_indices is None else
+                    best_w[inverse_sort_indices].copy())
+        if save_csv:
+            self._save_truth_table_csv(truth_table,csv_filename)
+        if return_truth_table:
+            return result_w,self._format_truth_table(truth_table)
+        return result_w
+
     def _generate_combinations(self, n_params: int, index_filtered: Optional[List[int]] = None) -> List[np.ndarray]:
         """
         Generate all 2^N - 1 combinations (exclude all-zeros).
@@ -953,78 +1549,35 @@ class WeightCombinationSearch:
         
         return combos
     
-    def _calculate_result(self, 
-                         coefficients: np.ndarray,
-                         weights: np.ndarray,
-                         combo: np.ndarray,
-                         wpn: float,
-                         index_filtered: Optional[List[int]] = None) -> float:
+    def _calculate_result(self,
+                          coefficients: np.ndarray,
+                          weights: np.ndarray,
+                          combo: np.ndarray,
+                          wpn: float,
+                          index_filtered: Optional[List[int]] = None,
+                          initializing: bool = False) -> float:
+        """Evaluate the precise dot product produced by committing this combo.
+
+        Mode A: first cycle seeds selected weights with WPN; later cycles
+        multiply nonzero selected weights and preserve zero unless late
+        initialization has been explicitly enabled.
+        Mode B: selected -> WPN; unselected -> 0.
+        Non-filtered weights are frozen in either mode.
         """
-        Calculate result using core formula with filtering support.
-        
-        Formula: param[i] * weight_mult[i] * wpn_mult[i]
-        
-        where:
-          - If i NOT in index_filtered (fixed weight): weight_mult[i] = W[i], wpn_mult[i] = 1
-          - If i IN index_filtered and combo[i]=True: weight_mult[i] = 1, wpn_mult[i] = WPN  
-          - If i IN index_filtered and combo[i]=False: weight_mult[i] = 0, wpn_mult[i] = 1
-        
-        Uses Numba JIT if available for ~10-50x speedup.
-        
-        Args:
-            coefficients: Parameter array
-            weights: Current weight array
-            combo: Boolean combination array
-            wpn: Current Weighted Possibility Number
-            index_filtered: Optional list of indices being optimized (None = all)
-            
-        Returns:
-            Calculated result
-        """
-        # Create set for fast lookup
-        if index_filtered is not None:
-            filtered_set = set(index_filtered)
-        else:
-            filtered_set = None
-        
         if self.use_numba:
-            # Use Numba JIT-compiled version (fast path)
-            # Convert filtered_set to array for Numba (can't use sets)
-            if filtered_set is not None:
-                filtered_mask = np.zeros(len(coefficients), dtype=np.bool_)
-                for idx in filtered_set:
-                    filtered_mask[idx] = True
-            else:
-                filtered_mask = np.ones(len(coefficients), dtype=np.bool_)  # All filtered
-            
-            # Ensure arrays are contiguous for Numba
-            coefficients = np.ascontiguousarray(coefficients)
-            weights = np.ascontiguousarray(weights)
-            combo = np.ascontiguousarray(combo, dtype=np.bool_)
-            filtered_mask = np.ascontiguousarray(filtered_mask, dtype=np.bool_)
-            return _calculate_result_numba(coefficients, weights, combo, wpn, filtered_mask)
-        else:
-            # Pure Python fallback
-            result = 0.0
-            
-            for i in range(len(coefficients)):
-                # Check if this index is in the filter
-                is_filtered = (filtered_set is None) or (i in filtered_set)
-                
-                if is_filtered:
-                    # This index is being tested - use combo and WPN
-                    weight_mult = 1.0 if combo[i] else 0.0
-                    wpn_mult = wpn if combo[i] else 1.0
-                else:
-                    # Fixed weight (not in current filter) - use W[i] as-is
-                    weight_mult = weights[i]
-                    wpn_mult = 1.0
-                
-                # Calculate contribution
-                result += coefficients[i] * weight_mult * wpn_mult
-            
-            return result
-    
+            mask = np.ones(len(coefficients), dtype=np.bool_) if index_filtered is None else np.zeros(len(coefficients), dtype=np.bool_)
+            if index_filtered is not None:
+                mask[index_filtered] = True
+            return float(_calculate_result_numba(
+                np.ascontiguousarray(coefficients, dtype=np.float64),
+                np.ascontiguousarray(weights, dtype=np.float64),
+                np.ascontiguousarray(combo, dtype=np.bool_),
+                float(wpn), np.ascontiguousarray(mask), self.weight_mode == "A",
+                initializing, self.late_initialization, self.late_initialization_base
+            ))
+        return float(np.dot(coefficients, self._candidate_weights(
+            weights, combo, wpn, index_filtered, initializing=initializing)))
+
     def _find_winner(self, cycle_results: List[Dict]) -> Dict:
         """
         Find winner with tie breaking (result > target preferred).

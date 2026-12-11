@@ -1,0 +1,19 @@
+{
+  "graph": { "cities": 7, "sparse": false, "seed": 20261210 },
+  "wcs": {
+    "origin": "A",
+    "max_expansions_per_probe": 13,
+    "max_candidate_probes": 70,
+    "geometric_steps": 3,
+    "midpoint_steps": 0,
+    "allow_negative_wpn": false,
+    "late_initialization": false,
+    "late_initialization_base": 1.0,
+    "tie_break": "prefer_zero",
+    "random_seed": 20261210,
+    "max_cities": 8,
+    "update_backend": "python",
+    "use_bgt_state_index": true,
+    "use_state_dominance": true
+  }
+}

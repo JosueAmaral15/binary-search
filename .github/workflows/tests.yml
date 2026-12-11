@@ -2,36 +2,35 @@ name: Tests
 
 on:
   push:
-    branches: [ main, COM-* ]
+    branches: [main, 'COM-*', 'integration/**']
   pull_request:
-    branches: [ main ]
+    branches: [main, 'COM-*']
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.8', '3.9', '3.10', '3.11', '3.12']
+        python-version: ['3.10', '3.11', '3.12']
 
     steps:
-    - uses: actions/checkout@v3
-    
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
-      with:
-        python-version: ${{ matrix.python-version }}
-    
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install pytest pytest-cov numpy
-    
-    - name: Run tests with coverage
-      run: |
-        export PYTHONPATH=binary_rate_optimizer:binary_search_algorithms:$PYTHONPATH
-        pytest tests/ -v --cov=binary_rate_optimizer --cov=binary_search_algorithms --cov-report=term-missing
-    
-    - name: Check coverage threshold
-      run: |
-        export PYTHONPATH=binary_rate_optimizer:binary_search_algorithms:$PYTHONPATH
-        pytest tests/ --cov=binary_rate_optimizer --cov=binary_search_algorithms --cov-report=term --cov-fail-under=70
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pytest pytest-cov pandas scipy scikit-learn
+      - name: Run maintained regression tests with coverage
+        env:
+          PYTHONPATH: ".:experiments/wcs_tsp"
+        run: |
+          python -m pytest -q \
+            tests/binary_search tests/optimization tests/linear_systems \
+            tests/integration tests/benchmarks tests/wcs \
+            tests/test_combinatorial.py experiments/wcs_tsp/tests \
+            --cov=math_toolkit --cov-report=term-missing --cov-fail-under=70

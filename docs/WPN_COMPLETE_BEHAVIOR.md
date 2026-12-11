@@ -1,8 +1,10 @@
+> **Historical document:** The current WCS-A behavior is specified in [WCS_A_PROGRESSIVE_SPEC.md](WCS_A_PROGRESSIVE_SPEC.md). This file remains unchanged in substance to preserve the research history.
+
 # WeightCombinationSearch - Complete WPN Behavior Documentation
 
 **Date:** 2026-02-06  
 **Author:** User specifications with detailed examples  
-**Status:** Authoritative reference for WPN algorithm
+**Status:** Historical specification (superseded by `WCS_A_PROGRESSIVE_SPEC.md` on 2026-12-10; contradictions retained for provenance)
 
 ---
 
