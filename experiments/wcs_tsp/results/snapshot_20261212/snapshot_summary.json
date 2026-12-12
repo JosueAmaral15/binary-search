@@ -1,0 +1,120 @@
+{
+  "status": "evaluated",
+  "cases": 1536,
+  "distinct_graphs": 128,
+  "config": {
+    "per_group": 8,
+    "seed_bases": [
+      20261212,
+      20361212
+    ],
+    "prefixes": [
+      0,
+      4
+    ],
+    "budgets": [
+      6,
+      12
+    ],
+    "phases": [
+      "initial",
+      "multiply",
+      "zero_locked"
+    ]
+  },
+  "order_invariance_checks": 1536,
+  "wall_seconds": 6.327,
+  "wcs_best_valid": 1186,
+  "wcs_best_optimal": 1069,
+  "astar_single_valid": 939,
+  "astar_single_optimal": 939,
+  "astar_total_valid": 1530,
+  "astar_total_optimal": 1530,
+  "best_beats_single": 247,
+  "best_beats_total": 0,
+  "astar_total_beats_best": 461,
+  "mean_actual_candidate_expansions": 49.09,
+  "best_mask_histogram": {
+    "000": 1126,
+    "010": 43,
+    "011": 13,
+    "110": 69,
+    "100": 241,
+    "001": 40,
+    "101": 4
+  },
+  "by_phase_budget": {
+    "initial_cap6": {
+      "count": 256,
+      "best_valid": 156,
+      "best_optimal": 145,
+      "astar_single_valid": 126,
+      "astar_single_optimal": 126,
+      "astar_total_valid": 254,
+      "astar_total_optimal": 254,
+      "best_beats_single": 30,
+      "best_beats_total": 0,
+      "astar_total_beats_best": 109
+    },
+    "initial_cap12": {
+      "count": 256,
+      "best_valid": 238,
+      "best_optimal": 221,
+      "astar_single_valid": 187,
+      "astar_single_optimal": 187,
+      "astar_total_valid": 256,
+      "astar_total_optimal": 256,
+      "best_beats_single": 51,
+      "best_beats_total": 0,
+      "astar_total_beats_best": 35
+    },
+    "multiply_cap6": {
+      "count": 256,
+      "best_valid": 156,
+      "best_optimal": 140,
+      "astar_single_valid": 126,
+      "astar_single_optimal": 126,
+      "astar_total_valid": 254,
+      "astar_total_optimal": 254,
+      "best_beats_single": 30,
+      "best_beats_total": 0,
+      "astar_total_beats_best": 114
+    },
+    "multiply_cap12": {
+      "count": 256,
+      "best_valid": 243,
+      "best_optimal": 218,
+      "astar_single_valid": 187,
+      "astar_single_optimal": 187,
+      "astar_total_valid": 256,
+      "astar_total_optimal": 256,
+      "best_beats_single": 56,
+      "best_beats_total": 0,
+      "astar_total_beats_best": 38
+    },
+    "zero_locked_cap6": {
+      "count": 256,
+      "best_valid": 158,
+      "best_optimal": 137,
+      "astar_single_valid": 126,
+      "astar_single_optimal": 126,
+      "astar_total_valid": 254,
+      "astar_total_optimal": 254,
+      "best_beats_single": 32,
+      "best_beats_total": 0,
+      "astar_total_beats_best": 117
+    },
+    "zero_locked_cap12": {
+      "count": 256,
+      "best_valid": 235,
+      "best_optimal": 208,
+      "astar_single_valid": 187,
+      "astar_single_optimal": 187,
+      "astar_total_valid": 256,
+      "astar_total_optimal": 256,
+      "best_beats_single": 48,
+      "best_beats_total": 0,
+      "astar_total_beats_best": 48
+    }
+  }
+}
